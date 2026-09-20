@@ -164,7 +164,7 @@ def _print_summary(should_fix: bool, total: Finding) -> None:
 
 
 def run_doctor(args):
-    """Run diagnostic checks."""
+    """Run diagnostic checks and return failure while problems remain."""
     should_fix = getattr(args, 'fix', False)
     # Doctor runs from the interactive CLI, so CLI-gated tool checks (e.g. cronjob) see the same context.
     os.environ.setdefault("HERMES_INTERACTIVE", "1")
@@ -185,6 +185,7 @@ def run_doctor(args):
         from hermes_cli.doctor_live import maybe_run_live_checks
         maybe_run_live_checks(args, total.manual_issues)
     _print_summary(should_fix, total)
+    return 1 if total.issues or total.manual_issues else 0
 
 
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----

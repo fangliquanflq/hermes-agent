@@ -26,6 +26,22 @@ from hermes_cli import doctor_config
 from tools import browser_tool_install as bt_install
 
 
+@pytest.mark.parametrize(
+    "finding",
+    [doctor.Finding(issues=["repair config"]), doctor.Finding(manual_issues=["repair manually"])],
+)
+def test_run_doctor_returns_failure_for_unresolved_findings(monkeypatch, finding):
+    monkeypatch.setattr(doctor, "DOCTOR_CHECKS", ((None, lambda _fix: finding),))
+
+    assert doctor.run_doctor(Namespace(fix=False)) == 1
+
+
+def test_run_doctor_returns_success_when_fixes_leave_no_findings(monkeypatch):
+    monkeypatch.setattr(doctor, "DOCTOR_CHECKS", ((None, lambda _fix: doctor.Finding(fixed=1)),))
+
+    assert doctor.run_doctor(Namespace(fix=True)) == 0
+
+
 class TestDoctorPlatformHints:
     def test_termux_package_hint(self, monkeypatch):
         monkeypatch.setenv("TERMUX_VERSION", "0.118.3")
