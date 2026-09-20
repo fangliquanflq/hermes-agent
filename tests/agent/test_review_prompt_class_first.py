@@ -76,6 +76,14 @@ def test_combined_review_prompt_has_memory_section():
     assert "memory tool" in prompt
 
 
+def test_memory_review_prompts_honor_no_save_requests():
+    for prompt in (AIAgent._MEMORY_REVIEW_PROMPT, AIAgent._COMBINED_REVIEW_PROMPT):
+        lower = prompt.lower()
+        assert "never save" in lower
+        assert "asked you not to remember or persist" in lower
+        assert "no-save request itself is not permission" in lower
+
+
 
 
 

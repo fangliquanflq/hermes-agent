@@ -820,15 +820,11 @@ class TestBatchRefusesToEmptyNonEmptyStore:
 
 
 # =========================================================================
-# Background-review delete gate (#105921)
+# Background-review write gate (#105921, #116788)
 # =========================================================================
 
-class TestBackgroundReviewDeleteGate:
-    """An unattended background-review fork may append, never delete: the near-limit
-    'consolidate now' hint is otherwise an instruction to decide what to forget,
-    executed with no human in the loop. Denied ops are staged as pending proposals
-    (surfaced via /memory pending) instead of silently dropped — the fork's own review
-    summary is never published back."""
+class TestBackgroundReviewWriteGate:
+    """Every unattended background-review write is a pending proposal, never a live mutation."""
 
     def test_remove_staged_not_applied(self, store, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -880,14 +876,22 @@ class TestBackgroundReviewDeleteGate:
         # Atomic: the batch is only a proposal — its add must not land either.
         assert "fork consolidation" not in store._entries_for("memory")
 
-    def test_add_still_allowed_in_background_review(self, store):
+    def test_add_staged_not_applied_in_background_review(self, store, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         token = set_current_write_origin("background_review")
         try:
             result = json.loads(memory_tool(action="add", content="a fact worth keeping", store=store))
         finally:
             reset_current_write_origin(token)
         assert result["success"] is True
-        assert "a fact worth keeping" in store._entries_for("memory")
+        assert result["staged"] is True
+        assert result["proposal_staged"] is True
+        assert "a fact worth keeping" not in store._entries_for("memory")
+        from tools.write_approval import MEMORY, get_pending
+        record = get_pending(MEMORY, result["pending_id"])
+        assert record["payload"] == {
+            "action": "add", "target": "memory", "content": "a fact worth keeping", "old_text": None,
+        }
 
     def test_foreground_remove_unaffected(self, store):
         store.add("memory", "entry a supervised turn may remove")

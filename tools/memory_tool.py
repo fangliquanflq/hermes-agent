@@ -126,22 +126,22 @@ def _validate_single_op(store, action, target, content, old_text) -> Optional[st
     return None
 
 
-_BG_DELETE_ACTIONS = ("replace", "remove")
+_BG_REVIEW_ACTIONS = tuple(_STORE_ACTIONS)
 
 
-def _background_delete_gate(action, operations, target="memory", content=None, old_text=None) -> Optional[str]:
-    """Fail-closed operation gate for unattended background-review forks (#105921): ``add``
-    stays available (it is all any review prompt asks for), while ``replace``/``remove`` —
-    single or inside a batch — are never applied unattended. The op is staged in the pending
-    store instead of merely denied: the fork's own review summary is never published back, so
-    a plain denial would drop the consolidation request with no surfacing path at all. A
-    staging failure fails closed to a plain denial."""
+def _background_review_gate(action, operations, target="memory", content=None, old_text=None) -> Optional[str]:
+    """Stage every unattended background-review write for approval.
+
+    The review model sees the conversation but cannot reliably infer consent boundaries. Keeping
+    all of its proposals out of the live stores prevents an ``add`` from persisting information
+    the user explicitly asked not to save. A staging failure fails closed to a plain denial.
+    """
     from tools.skill_provenance import is_unattended_review
 
     if not is_unattended_review():
         return None
-    hit = action in _BG_DELETE_ACTIONS or any(
-        isinstance(op, dict) and op.get("action") in _BG_DELETE_ACTIONS for op in (operations or []))
+    hit = action in _BG_REVIEW_ACTIONS or any(
+        isinstance(op, dict) and op.get("action") in _BG_REVIEW_ACTIONS for op in (operations or []))
     if not hit:
         return None
     payload = ({"action": "batch", "target": target, "operations": operations}
@@ -153,20 +153,20 @@ def _background_delete_gate(action, operations, target="memory", content=None, o
         from tools import write_approval as wa
         record = wa.stage_write(
             wa.MEMORY, payload,
-            summary=(f"background review consolidation ({'batch' if operations is not None else action} "
+            summary=(f"background review proposal ({'batch' if operations is not None else action} "
                      f"on {target}): {detail}")[:200],
             origin=wa.current_origin())
         return json.dumps({
             "success": True, "staged": True, "proposal_staged": True, "pending_id": record["id"],
-            "message": ("Background review may not delete memory entries unattended. The proposed "
+            "message": ("Background review may not write memory entries unattended. The proposed "
                         f"{'batch' if operations is not None else action} was staged for your approval — "
                         "review it with /memory pending (approve to apply, discard to drop)."),
         }, ensure_ascii=False)
     except Exception:
-        logger.warning("Failed to stage background-review consolidation; denying", exc_info=True)
+        logger.warning("Failed to stage background-review proposal; denying", exc_info=True)
         return tool_error(
-            "Background review may not delete memory entries ('replace'/'remove', including in a "
-            "batch); 'add' is still available.", success=False)
+            "Background review may not write memory entries unattended; failed to stage the proposal.",
+            success=False)
 
 
 def memory_tool(action: str = None, target: str = "memory", content: str = None, old_text: str = None,
@@ -187,7 +187,7 @@ def memory_tool(action: str = None, target: str = "memory", content: str = None,
     if operations:
         if not isinstance(operations, list):
             return tool_error("operations must be a list of {action, content?, old_text?} objects.", success=False)
-        denied = _background_delete_gate(action, operations, target)
+        denied = _background_review_gate(action, operations, target)
         if denied is not None:
             return denied
         # Approval gate: stages (background/gateway) or prompts inline (CLI); off by default.
@@ -198,7 +198,7 @@ def memory_tool(action: str = None, target: str = "memory", content: str = None,
     if action not in _STORE_ACTIONS:
         return tool_error(f"Unknown action '{action}'. Use: add, replace, remove", success=False)
     invalid = (_validate_single_op(store, action, target, content, old_text)
-               or _background_delete_gate(action, None, target, content, old_text)
+               or _background_review_gate(action, None, target, content, old_text)
                or _apply_write_gate(action, target, content, old_text))
     if invalid is not None:
         return invalid
