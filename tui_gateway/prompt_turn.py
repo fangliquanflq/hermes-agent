@@ -393,15 +393,20 @@ def _after_complete_turn(sid: str, session: dict, st: _TurnRun, raw: Any) -> Non
             logger.info("Dropping pending title for session %s: %s", _session_key, exc)
         except Exception:
             pass  # transient DB failure — keep pending_title for retry
-    # Voice fallback when the streaming pipeline couldn't start (tts_queue already spoke
-    # everything otherwise); barge-aware.
-    if st.tts_queue is None and isinstance(raw, str) and raw.strip() and _voice_tts_enabled():
-        try:
-            threading.Thread(target=_speak_text_with_barge, args=(raw,), daemon=True).start()
-        except ImportError:
-            logger.warning("voice TTS skipped: hermes_cli.voice unavailable")
-        except Exception as e:
-            logger.warning("voice TTS dispatch failed: %s", e)
+    if isinstance(raw, str) and raw.strip() and _voice_tts_enabled():
+        if st.tts_queue is not None:
+            # Budget-exhaustion summaries and other non-streamed fallbacks bypass
+            # stream_callback. Keep them on this turn's queue so the sentinel in
+            # _finish_turn flushes them through the normal barge-aware pipeline.
+            if not st.tts_text_streamed:
+                st.tts_queue.put(raw)
+        else:
+            try:
+                threading.Thread(target=_speak_text_with_barge, args=(raw,), daemon=True).start()
+            except ImportError:
+                logger.warning("voice TTS skipped: hermes_cli.voice unavailable")
+            except Exception as e:
+                logger.warning("voice TTS dispatch failed: %s", e)
 
 
 def _dispatch_followup_turn(rid, sid: str, session: dict, prompt: Any, what: str, *,
@@ -476,6 +481,7 @@ class _TurnRun:
     scopes: _TurnScopes = dataclasses.field(default_factory=_TurnScopes)
     result: Any = None  # read after the finally for leftover /steer
     tts_queue: Any = None
+    tts_text_streamed: bool = False
     thinking_started: bool = False
     history: list = dataclasses.field(default_factory=list)
     history_version: int = 0
@@ -637,6 +643,8 @@ def _invoke_agent(
             payload["rendered"] = r
         if st.tts_queue is not None and isinstance(delta, str):
             st.tts_queue.put(delta)
+            if delta:
+                st.tts_text_streamed = True
         _emit("message.delta", sid, payload)
 
     # Interim assistant text (commentary beside tool calls, pre-nudge final answer) is sealed
