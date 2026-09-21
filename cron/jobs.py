@@ -1638,6 +1638,19 @@ def _normalize_reasoning_effort(value: Any) -> Optional[str]:
     return text
 
 
+def _normalize_min_response_chars(value: Any) -> int:
+    """Validate the opt-in minimum length for a usable agent response."""
+    if isinstance(value, bool):
+        raise ValueError("min_response_chars must be a non-negative integer.")
+    try:
+        normalized = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("min_response_chars must be a non-negative integer.") from None
+    if normalized < 0 or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError("min_response_chars must be a non-negative integer.")
+    return normalized
+
+
 # Normalizers for create_job (all fields) / update_job (present fields). Invalid values raise BEFORE
 # storing.
 _CREATE_FIELD_NORMALIZERS: Dict[str, Callable[[Any], Any]] = {
@@ -1658,6 +1671,7 @@ _UPDATE_FIELD_NORMALIZERS: Dict[str, Callable[[Any], Any]] = {
     "monitor_script": _normalize_job_optional_text,
     "monitor_url": _normalize_job_optional_text,
     "reasoning_effort": _normalize_reasoning_effort,
+    "min_response_chars": _normalize_min_response_chars,
 }
 
 
@@ -1725,6 +1739,7 @@ def create_job(
     monitor_url: Optional[str] = None,
     reasoning_effort: Optional[str] = None,
     failure_deliver: Optional[str] = None,
+    min_response_chars: int = 0,
     paused: bool = False,
     paused_reason: Optional[str] = None,
     pinned: bool = False,
@@ -1736,7 +1751,9 @@ def create_job(
     delivered verbatim, requires ``script``). context_from: job id(s) whose latest output is
     injected. workdir: absolute cwd for tools/scripts. monitor_script/monitor_url: cheap monitor
     source run FIRST each tick; unchanged output suppresses the agent run (mutually exclusive,
-    incompatible with ``no_agent``). reasoning_effort: per-job pin; capability NOT validated."""
+    incompatible with ``no_agent``). reasoning_effort: per-job pin; capability NOT validated.
+    min_response_chars: reject non-silent agent responses shorter than this many characters; 0
+    disables the gate."""
     if not isinstance(paused, bool):
         raise ValueError("paused must be a boolean.")
     if paused_reason is not None and not isinstance(paused_reason, str):
@@ -1760,6 +1777,7 @@ def create_job(
     normalized_skills = _normalize_skill_list(skill, skills)
     normalized_attach = attach_to_session if isinstance(attach_to_session, bool) else None
     normalized_reasoning_effort = _normalize_reasoning_effort(reasoning_effort)
+    normalized_min_response_chars = _normalize_min_response_chars(min_response_chars)
 
     _validate_job_mode_invariants(f["monitor_script"], f["monitor_url"], f["no_agent"], f["script"])
     prompt_text = _coerce_job_text(prompt).strip()
@@ -1822,6 +1840,7 @@ def create_job(
     for key, value in (
         ("attach_to_session", normalized_attach), ("reasoning_effort", normalized_reasoning_effort),
         ("failure_deliver", f["failure_deliver"]),
+        ("min_response_chars", normalized_min_response_chars or None),
     ):
         if value is not None:
             job[key] = value

@@ -1972,7 +1972,9 @@ def _run_agent_with_watchdog(
     return result
 
 
-def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgent) -> str:
+def _final_response_from_result(
+    result: dict, job_id: str, job_name: str, AIAgent, min_response_chars: int = 0,
+) -> str:
     """Deliverable final response from a ``run_conversation`` result. Raises RuntimeError on
     `failed=True`/`completed=False`: the error text may sit in `final_response` and would otherwise
     be delivered as the reply with the job marked ok."""
@@ -2036,6 +2038,16 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
                 "Job '%s': abnormal empty turn (%s) — suppressing explainer for cron delivery",
                 job_id, turn_exit_reason)
             final_response = ""
+    response_text = final_response.strip()
+    if (
+        min_response_chars > 0
+        and response_text
+        and not _is_cron_silence_response(response_text)
+        and len(response_text) < min_response_chars
+    ):
+        raise RuntimeError(
+            f"agent response was too short to be usable "
+            f"({len(response_text)} < {min_response_chars} characters)")
     return final_response
 
 
@@ -2501,7 +2513,9 @@ def run_job(
         result = _run_agent_with_watchdog(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
             worker_state=_worker_state)
-        final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+        final_response = _final_response_from_result(
+            result, job_id, job_name, AIAgent,
+            min_response_chars=int(job.get("min_response_chars") or 0))
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
             # Pre-agent provider switch (#74349) rides with the delivered report; silence and the
