@@ -355,6 +355,8 @@ def _apply_featured(rows: list[dict]) -> None:
     """Attach a ``featured_models`` shortlist to each aggregator row: newest ``_FEATURED_PER_LAB`` per
     vendor by models.dev ``release_date`` (ranked within the row, never vs. today, so it is stable);
     ties keep curated order. Non-aggregators get an empty list and keep top-N behaviour."""
+    from hermes_cli.providers import is_routing_aggregator
+
     try:
         from agent.models_dev import get_model_info
     except Exception:
@@ -362,6 +364,9 @@ def _apply_featured(rows: list[dict]) -> None:
 
     for row in rows:
         slug = str(row.get("slug") or "").strip().lower()
+        if row.get("is_user_defined") or not is_routing_aggregator(slug):
+            row["featured_models"] = []
+            continue
         models = row.get("models") or []
 
         by_lab: dict[str, list[tuple[int, str, str]]] = {}  # only multi-lab aggregators get a shortlist

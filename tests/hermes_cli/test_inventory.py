@@ -110,6 +110,24 @@ def _nous_row(model: str = "openai/gpt-5.5") -> dict:
     }
 
 
+def test_featured_shortlist_only_applies_to_routing_aggregators():
+    from hermes_cli.inventory import _apply_featured
+
+    models = [f"Qwen/model-{i}" for i in range(7)] + ["deepseek-ai/model"]
+    rows = [
+        {"slug": "modelscope", "is_user_defined": True, "models": models},
+        {"slug": "custom:proxy", "is_user_defined": True, "models": models},
+        {"slug": "openrouter", "is_user_defined": False, "models": models},
+        {"slug": "not-a-provider", "is_user_defined": False, "models": models},
+    ]
+    _apply_featured(rows)
+
+    assert rows[0]["featured_models"] == []
+    assert rows[1]["featured_models"] == []
+    assert len(rows[2]["featured_models"]) < len(models)
+    assert rows[3]["featured_models"] == []
+
+
 
 
 
