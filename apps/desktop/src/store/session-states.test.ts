@@ -1410,6 +1410,18 @@ describe('isSessionRemote (#94640)', () => {
     expect(isSessionRemote('stored-1')).toBe(true)
   })
 
+  it('uses an exact connection id when a remote session owner has no mode', () => {
+    $connection.set({ mode: 'local' } as never)
+    $sessionTiles.set([
+      { ownerRoute: { connectionId: 'homelab', profile: 'default' }, runtimeId: 'rt-remote', storedSessionId: 'stored-remote' },
+      { ownerRoute: { connectionId: 'local', profile: 'default' }, runtimeId: 'rt-local', storedSessionId: 'stored-local' }
+    ])
+
+    expect(isSessionRemote('rt-remote')).toBe(true)
+    expect(isSessionRemote('stored-remote')).toBe(true)
+    expect(isSessionRemote('rt-local')).toBe(false)
+  })
+
   it('falls back to ambient when the owner is a bare pool profile (no connectionId/mode)', () => {
     $connection.set({ mode: 'remote' } as never)
     setSessions([{ id: 'stored-2', profile: 'loki' } as never])

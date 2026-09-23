@@ -1260,13 +1260,14 @@ syncPreviewScope()
  * decide image.attach vs image.attach_bytes ships a client-local path to a
  * remote backend that can't resolve it (#94640). A bare profile name (no
  * connectionId) is a pool profile of the ambient connection, so ambient mode
- * still applies there.
+ * still applies there. Exact routes reconstructed from session rows or runtime
+ * events have no `mode`; their connection id still identifies the remote host.
  */
 export function isSessionRemote(sessionId: null | string | undefined): boolean {
   const owner = knownOwnerForSession(sessionId)
 
-  if (owner && typeof owner === 'object' && owner.mode) {
-    return owner.mode === 'remote'
+  if (isSessionOwnerRoute(owner)) {
+    return owner.mode === 'remote' || owner.connectionId !== LOCAL_CONNECTION_ID
   }
 
   return $connection.get()?.mode === 'remote'
