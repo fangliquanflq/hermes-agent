@@ -85,6 +85,27 @@ def test_show_defaults_to_env_task_id(worker_env):
     assert "runs" in d
 
 
+def test_profile_home_override_owns_kanban_authorship(monkeypatch, worker_env, tmp_path):
+    """A multiplexed tick's context-local profile outranks launch-process identity."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools import kanban_tools as kt
+
+    profile_home = tmp_path / ".hermes" / "profiles" / "orchestrator"
+    profile_home.mkdir(parents=True)
+    token = set_hermes_home_override(profile_home)
+    try:
+        kt._handle_comment({"task_id": worker_env, "body": "profile-scoped nudge"})
+        created = json.loads(kt._handle_create({"title": "child", "assignee": "test-worker"}))
+    finally:
+        reset_hermes_home_override(token)
+
+    with kbc.connect() as conn:
+        assert kb.list_comments(conn, worker_env)[-1].author == "orchestrator"
+        assert kb.get_task(conn, created["task_id"]).created_by == "orchestrator"
+
+
 def test_list_filters_tasks(monkeypatch, worker_env):
     """kanban_list gives orchestrators filtered board discovery."""
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
