@@ -1066,6 +1066,69 @@ class TestBackgroundOwnershipPolicyConsistency:
         assert before["success"] is False
         assert after["success"] is True, after
 
+    def test_qualified_write_uses_bare_ownership_and_telemetry(self, tmp_path, monkeypatch):
+        from tools import skill_usage
+        from tools.skill_provenance import (
+            BACKGROUND_REVIEW, reset_current_write_origin, set_current_write_origin,
+        )
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        root = tmp_path / ".hermes" / "skills"
+        root.mkdir(parents=True)
+        with _skill_dir(root):
+            token = set_current_write_origin(BACKGROUND_REVIEW)
+            try:
+                created = json.loads(skill_manage(
+                    action="create", name="lessons", category="research", content=VALID_SKILL_CONTENT,
+                ))
+            finally:
+                reset_current_write_origin(token)
+            assert created["success"] is True, created
+            # Older activity can leave an unmanaged record at the qualified key.
+            skill_usage.bump_view("research/lessons")
+            token = set_current_write_origin(BACKGROUND_REVIEW)
+            try:
+                from tools.skill_manager_guards import mark_background_review_skill_read
+                mark_background_review_skill_read(root / "research" / "lessons" / "SKILL.md")
+                result = json.loads(skill_manage(
+                    action="patch", name="research/lessons",
+                    old_string="Do the thing.", new_string="Do the new thing.",
+                ))
+            finally:
+                reset_current_write_origin(token)
+            usage = skill_usage.load_usage()
+        assert result["success"] is True, result
+        assert usage["lessons"]["created_by"] == "agent"
+        assert usage["lessons"]["patch_count"] == 1
+        assert usage["research/lessons"].get("created_by") is None
+        assert usage["research/lessons"]["patch_count"] == 0
+
+    def test_qualified_write_cannot_borrow_qualified_ownership(self, tmp_path, monkeypatch):
+        from tools import skill_usage
+        from tools.skill_provenance import (
+            BACKGROUND_REVIEW, reset_current_write_origin, set_current_write_origin,
+        )
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        root = tmp_path / ".hermes" / "skills"
+        root.mkdir(parents=True)
+        with _skill_dir(root):
+            assert json.loads(skill_manage(
+                action="create", name="manual", category="research", content=VALID_SKILL_CONTENT,
+            ))["success"]
+            skill_usage.mark_agent_created("research/manual")
+            token = set_current_write_origin(BACKGROUND_REVIEW)
+            try:
+                result = json.loads(skill_manage(
+                    action="patch", name="research/manual",
+                    old_string="Do the thing.", new_string="Do the new thing.",
+                ))
+            finally:
+                reset_current_write_origin(token)
+        assert result["success"] is False
+        assert "not curator-managed" in result["error"]
+        assert "Do the thing." in (root / "research" / "manual" / "SKILL.md").read_text(encoding="utf-8")
+
 
 # ---------------------------------------------------------------------------
 # Pinned-skill guard — skill_manage refuses only `delete` on pinned skills.

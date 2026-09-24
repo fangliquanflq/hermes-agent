@@ -167,6 +167,8 @@ def _background_review_write_guard(
     has no user in the loop, so it is also blocked on pinned/external/bundled/hub skills."""
     if not _is_background_review():
         return None
+    # Curator provenance is keyed by the bare skill directory, not category/name.
+    name = skill_dir.name
     refuse = f"Refusing background curator {action} for"
     if _is_pinned(name, "pinned skill guard"):
         return _refusal(
