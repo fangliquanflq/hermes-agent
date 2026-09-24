@@ -307,7 +307,34 @@ interface BotMetaSaveResult {
 /** `profiles.configure` reply. Older gateways answer without `applied` at all,
  *  which is what makes the field optional rather than the contract. */
 interface ProfilesConfigureResult {
-  applied?: { ui_meta?: boolean }
+  applied?: { ui_meta?: boolean; ui_meta_conflicts?: Record<string, unknown> }
+}
+
+async function configureBotMeta(bot: RosterRow, name: string, route: null | ProfileRoute, patch: StoredBotMeta) {
+  const request = <T>(method: string, params: Record<string, unknown>) =>
+    route ? requestForBot<T>(bot, method, params) : host.request(method, params) as Promise<T>
+
+  // The roster cache can predate another client's title edit. Read from the
+  // owner immediately before each write and reapply only this save's fields.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const roster = await request<{ profiles?: RosterRow[] }>('profiles.list', {})
+    const profile = roster?.profiles?.find(row => row.name === name)
+    const server = profile?.ui_meta?.['hermes-bots']
+    const revision = profile?.ui_meta_revisions?.['hermes-bots']
+    const { image, pet, chat, ...fields } = patch
+    const params: Record<string, unknown> = {
+      name,
+      ui_meta: { 'hermes-bots': { ...(server && typeof server === 'object' ? server : {}), ...fields } }
+    }
+    if (typeof revision === 'number') {
+      params.ui_meta_expected_revisions = { 'hermes-bots': revision }
+    } else if (profile && profile.ui_meta_revisions) {
+      params.ui_meta_expected_revisions = { 'hermes-bots': 0 }
+    }
+    const result = await request<ProfilesConfigureResult>('profiles.configure', params)
+    if (!result?.applied?.ui_meta_conflicts?.['hermes-bots']) return result
+  }
+  return { applied: { ui_meta: false } }
 }
 
 export async function saveBotMeta(owner: RosterRow | string, patch: StoredBotMeta): Promise<BotMetaSaveResult> {
@@ -350,23 +377,7 @@ export async function saveBotMeta(owner: RosterRow | string, patch: StoredBotMet
   let serverRequest: null | Promise<ProfilesConfigureResult> = null
 
   try {
-    const { image, pet, ...rest } = next[key] || {}
-
-    const request = route
-      ? requestForBot(bot, 'profiles.configure', {
-          name,
-          ui_meta: {
-            'hermes-bots': rest
-          }
-        })
-      : host.request('profiles.configure', {
-          name,
-          ui_meta: {
-            'hermes-bots': rest
-          }
-        })
-
-    serverRequest = Promise.resolve(request) as Promise<ProfilesConfigureResult>
+    serverRequest = configureBotMeta(bot, name, route, patch)
   } catch {
     /* older/unavailable gateway — the local fallback remains saved */
   }
