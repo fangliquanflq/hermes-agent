@@ -1559,6 +1559,26 @@ def _profile_live_catalog(normalized: str) -> Optional[list[str]]:
     return probe_profile_catalog(normalized, profile, api_key, base_url or profile.base_url or None)
 
 
+def _configured_provider_catalog(normalized: str) -> Optional[list[str]]:
+    """Discover the selected API-key provider at its configured endpoint, not the vendor host."""
+    if normalized in {"openai", "openai-api", "anthropic", "azure-foundry", "custom"}:
+        return None  # These providers already have endpoint-aware discovery paths.
+    from hermes_cli.runtime_provider import _config_base_url_for_provider
+    from providers import get_provider_profile
+
+    base_url = _config_base_url_for_provider(_get_model_config_dict(), normalized)
+    profile = get_provider_profile(normalized)
+    if not base_url or profile is None or profile.auth_type != "api_key":
+        return None
+    api_key, _ = _api_key_credentials(normalized)
+    try:
+        live = fetch_api_models(api_key, base_url) if api_key else None
+    except Exception:
+        live = None
+    # A failed relay must not trigger a second probe to the canonical vendor host.
+    return list(live) if live is not None else list(_PROVIDER_MODELS.get(normalized, []) or profile.fallback_models)
+
+
 def probe_profile_catalog(normalized: str, profile, api_key: Optional[str], base_url: Optional[str]) -> Optional[list[str]]:
     """``profile.fetch_models`` gated on a key (no key → no doomed probe) and merged with the curated
     list; a raising catalog override degrades like a None return — fallback_models, not an empty picker."""
@@ -1605,6 +1625,9 @@ def provider_model_ids(provider: Optional[str], *, force_refresh: bool = False) 
         return _ollama_local_catalog(force_refresh)
 
     normalized = normalize_provider(provider)
+    configured = _configured_provider_catalog(normalized)
+    if configured is not None:
+        return configured
     fetcher = _PROVIDER_CATALOG_FETCHERS.get(normalized)
     if fetcher is not None:
         models = fetcher(normalized, force_refresh)
@@ -1742,8 +1765,13 @@ def _credential_fingerprint(provider: str) -> str:
     except Exception:
         pass
 
-    # config.yaml's model.base_url changes the endpoint discovery probes (data-residency hosts)
-    # without touching any env var, so it must change the fingerprint too.
+    # A configured provider endpoint changes discovery without touching an env var.
+    # Scope the value to its provider, or a different provider inherits a stale catalog.
+    try:
+        from hermes_cli.runtime_provider import _config_base_url_for_provider
+        parts.append(f"configured_base={_config_base_url_for_provider(_get_model_config_dict(), provider)}")
+    except Exception:
+        pass
     if provider in ("openai", "openai-api"):
         try:
             parts.append(f"effective_base={_openai_discovery_base_url(provider)}")
