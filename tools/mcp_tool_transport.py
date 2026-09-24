@@ -569,9 +569,11 @@ class MCPServerTransportMixin:
             # the MCP spec's transport-fallback behavior describes. Never on reconnect after a
             # proven session (``_ever_connected``: a genuine rejection on an established
             # transport must not silently switch transports), never on a timeout (not a
-            # transport mismatch — ``_is_streamable_http_rejection`` matches neither), and never
+            # transport mismatch — ``_is_streamable_http_rejection`` matches neither), never
+            # for a recorded 5xx (a server fault, even when the SDK reports -32603), and never
             # with ``strict_redirect_headers`` (SSE cannot enforce that boundary).
-            if (self._ever_connected or common[-1] or not _is_streamable_http_rejection(exc)):
+            if (self._ever_connected or common[-1] or self._http_rejection.get("status", 0) >= 500
+                    or not _is_streamable_http_rejection(exc)):
                 if http_detail != str(_unwrap_exception_group(exc)):  # opaque SDK error + a recorded rejection
                     raise ConnectionError(f"MCP server '{self.name}': Streamable HTTP connect failed "
                                           f"({http_detail})") from exc

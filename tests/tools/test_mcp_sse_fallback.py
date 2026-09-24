@@ -142,3 +142,17 @@ def test_opaque_rejection_without_fallback_surfaces_the_status(monkeypatch):
     with pytest.raises(ConnectionError, match=r"HTTP 503 from POST http://127\.0\.0\.1:1/mcp: upstream down"):
         asyncio.run(task._run_http(dict(_CONFIG)))
     assert "SSE" not in calls
+
+
+def test_opaque_server_error_retries_http_instead_of_falling_back_to_sse(monkeypatch):
+    """A recorded 503 disambiguates the SDK's opaque -32603 from a transport rejection."""
+    from tools.mcp_tool_errors import _classify_mcp_failure
+
+    task, calls = _task(monkeypatch, ExceptionGroup("g", [_SdkInternalError()]))
+    monkeypatch.setattr(MCPServerTask, "_streamable_http_transport", lambda self, *a, **k: self._http_rejection.update(
+        status=503, method="POST", url="http://127.0.0.1:1/mcp", body="upstream down") or object())
+    with pytest.raises(ConnectionError, match=r"HTTP 503 from POST http://127\.0\.0\.1:1/mcp: upstream down") as info:
+        asyncio.run(task._run_http(dict(_CONFIG)))
+    assert calls == ["HTTP"] or calls == ["legacy HTTP"]
+    assert task._sse_fallback is False
+    assert _classify_mcp_failure(info.value) == "transient"
