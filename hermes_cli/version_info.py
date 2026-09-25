@@ -55,10 +55,10 @@ def _derived_version(
     return base_version
 
 
-def _run_git(repo_dir: Path, *args: str) -> str | None:
+def _run_git(repo_dir: Path, *args: str, timeout: int = 3) -> str | None:
     try:
         result = subprocess.run(
-            ["git", *args], capture_output=True, text=True, timeout=3, cwd=str(repo_dir)
+            ["git", *args], capture_output=True, text=True, timeout=timeout, cwd=str(repo_dir)
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -97,13 +97,14 @@ def _calver_release_version(repo_dir: Path) -> tuple[str, int] | None:
     checkout past such a release would compare as "unknown" against plugins'
     ``requires_hermes``.
     """
-    described = _run_git(repo_dir, "describe", "--tags", "--long", "--match", "v2[0-9][0-9][0-9].*", "HEAD")
+    # Walking the full release history can exceed the short probe timeout in large source checkouts.
+    described = _run_git(repo_dir, "describe", "--tags", "--long", "--match", "v2[0-9][0-9][0-9].*", "HEAD", timeout=15)
     if not described:
         return None
     tag, count, _ = described.rsplit("-", 2)
     distance = _parse_nonnegative(count)
     try:
-        project = tomllib.loads(_run_git(repo_dir, "show", f"{tag}:pyproject.toml") or "").get("project", {})
+        project = tomllib.loads(_run_git(repo_dir, "show", f"{tag}:pyproject.toml", timeout=15) or "").get("project", {})
     except tomllib.TOMLDecodeError:
         return None
     version = project.get("version")
@@ -228,7 +229,7 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False) -> Ver
     except (OSError, subprocess.SubprocessError):
         dirty = False
 
-    tags = _run_git(repo_dir, "tag", "--merged", "HEAD", "--list", "v[0-9]*")
+    tags = _run_git(repo_dir, "tag", "--merged", "HEAD", "--list", "v[0-9]*", timeout=15)
     releases = [
         tag[1:]
         for tag in (tags or "").splitlines()
