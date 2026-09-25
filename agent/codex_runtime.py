@@ -744,18 +744,16 @@ def _output_text_of(item: Any) -> str:
 class _CodexResponseAssembler:
     """Assemble a Response-shaped ``SimpleNamespace`` from raw Responses SSE events.
 
-    Only ``usage`` / ``status`` / ``id`` are read from the terminal frame — never ``response.output``. Output
-    items come from ``output_item.done``, or are synthesized from text deltas, or settled from function calls
+    Output items come from ``output_item.done``, valid terminal messages, text deltas, or function calls
     announced via ``output_item.added`` but never confirmed (some backends omit per-item done events on success)."""
 
     has_tool_calls = first_delta_fired = saw_terminal = False
     next_output_sequence = 0
-    active_message_phase: str | None = None
     # Reasoning summary parts carry no separator; a summary_index change is where the blank line belongs.
     active_summary_index: Any = None
-    terminal_status: str = "completed"
+    terminal_status: str = "incomplete"
     terminal_usage = terminal_response_id = terminal_incomplete_details = terminal_error = None
-    # terminal_status defaults to "completed", so settlement needs an explicitly observed response.completed frame.
+    # Settlement needs an explicitly observed response.completed frame.
     saw_response_completed = False
 
     def __init__(self, *, model, on_text_delta, on_reasoning_delta, on_commentary_message, on_first_delta):
@@ -765,7 +763,12 @@ class _CodexResponseAssembler:
         # output_index / first-observed sequence per output item, in lockstep, so settled pending calls merge
         # back in stream order.
         self.output_indexes, self.output_sequences = [], []
-        self.text_deltas, self.commentary_text_deltas = [], []
+        self.text_deltas = []
+        self.message_phases: Dict[Any, str] = {}
+        self.commentary_text_deltas: Dict[Any, List[str]] = {}
+        self.message_keys_by_index: Dict[Any, Any] = {}
+        self.active_message_key = None
+        self.terminal_messages: List[tuple[Any, Any]] = []
         # pending_function_calls: announced-but-unconfirmed function calls keyed by item id. announced_output_order:
         # first-observed (sequence, output_index) per announced item id so a later .done keeps its announced position.
         self.pending_function_calls: Dict[str, Dict[str, Any]] = {}
@@ -774,12 +777,37 @@ class _CodexResponseAssembler:
     def _safe(self, cb: Callable | None, label: str, *args: Any) -> None:
         _call_guarded(cb, f"Codex stream {label} raised", args=args)
 
+    def _message_key(self, event: Any, item: Any = None) -> Any:
+        item_id = _event_field(event, "item_id") or _event_field(item, "id")
+        if item_id:
+            return ("id", str(item_id))
+        index = _event_field(event, "output_index")
+        if index is not None:
+            return self.message_keys_by_index.get(index, ("index", index))
+        return self.active_message_key
+
+    def _message_with_phase(self, item: Any, key: Any, fallback: Any = None) -> Any:
+        phase = _message_phase(item) or self.message_phases.get(key) or _message_phase(fallback)
+        if phase and _message_phase(item) is None:
+            # SDK objects may be immutable; do not mutate either stream frame or terminal snapshot.
+            fields = {name: _event_field(item, name) for name in ("type", "id", "role", "status", "content")}
+            fields["phase"] = phase
+            item = SimpleNamespace(**fields)
+        return item
+
     def _on_item_added(self, event: Any, event_type: str) -> None:
         item = _event_field(event, "item")
         item_type = _event_field(item, "type", "")
-        self.active_message_phase = _message_phase(item) if item_type == "message" else None
-        if self.active_message_phase == "commentary":
-            self.commentary_text_deltas = []
+        if item_type == "message":
+            key = self._message_key(event, item)
+            self.active_message_key = key
+            index = _event_field(event, "output_index")
+            if index is not None:
+                self.message_keys_by_index[index] = key
+            if (phase := _message_phase(item)):
+                self.message_phases[key] = phase
+            if phase == "commentary":
+                self.commentary_text_deltas[key] = []
         # Record first-observed ordering for EVERY announced item; .done must reuse it or a mixed
         # announced/pending stream without output_index values reorders the calls.
         item_id = str(_event_field(item, "id", ""))
@@ -801,12 +829,14 @@ class _CodexResponseAssembler:
             return
         # Harmony commentary/analysis text is mid-turn narration, never the final answer: route to the
         # reasoning callback, keep only the item for replay.
-        if self.active_message_phase == "commentary":
-            self.commentary_text_deltas.append(delta_text)
+        key = self._message_key(event)
+        phase = self.message_phases.get(key)
+        if phase == "commentary":
+            self.commentary_text_deltas.setdefault(key, []).append(delta_text)
             # Legacy fallback when no first-class commentary consumer is installed.
             if self.on_commentary_message is None:
                 self._safe(self.on_reasoning_delta, "on_reasoning_delta", delta_text)
-        elif self.active_message_phase == "analysis":
+        elif phase == "analysis":
             self._safe(self.on_reasoning_delta, "on_reasoning_delta", delta_text)
         else:
             self.text_deltas.append(delta_text)
@@ -854,6 +884,11 @@ class _CodexResponseAssembler:
         done_item = _event_field(event, "item")
         if done_item is None:
             return
+        key = self._message_key(event, done_item)
+        if _event_field(done_item, "type") == "message":
+            done_item = self._message_with_phase(done_item, key)
+            if (phase := _message_phase(done_item)):
+                self.message_phases[key] = phase
         self.output_items.append(done_item)
         # Reuse the announced position when known (fresh tail sequence for unannounced items); the .done
         # event's own output_index wins over the announced one.
@@ -866,10 +901,10 @@ class _CodexResponseAssembler:
         # Confirmed by the authoritative done event; never settle it twice.
         self.pending_function_calls.pop(done_id, None)
         if _message_phase(done_item) == "commentary" and self.on_commentary_message is not None:
-            commentary_text = "".join(self.commentary_text_deltas).strip() or _output_text_of(done_item)
+            commentary_text = _output_text_of(done_item) or "".join(self.commentary_text_deltas.get(key, [])).strip()
             if commentary_text:
                 self._safe(self.on_commentary_message, "on_commentary_message", commentary_text)
-            self.commentary_text_deltas = []
+        self.commentary_text_deltas.pop(key, None)
 
     def _on_terminal(self, event: Any, event_type: str) -> bool:
         self.saw_terminal = True
@@ -877,14 +912,23 @@ class _CodexResponseAssembler:
         if resp_obj is not None:
             self.terminal_usage, self.terminal_response_id = _event_field(resp_obj, "usage"), _event_field(resp_obj, "id")
             rstatus = _event_field(resp_obj, "status")
-            if isinstance(rstatus, str):
+            if isinstance(rstatus, str) and rstatus:
                 self.terminal_status = rstatus
+            else:
+                self.terminal_status = event_type.removeprefix("response.")
+            terminal_output = _event_field(resp_obj, "output")
+            if isinstance(terminal_output, list):
+                self.terminal_messages = [(index, item) for index, item in enumerate(terminal_output)
+                                          if _event_field(item, "type") == "message" and
+                                          isinstance(_event_field(item, "content"), list) and
+                                          _output_text_of(item)]
             if event_type == "response.incomplete":
                 self.terminal_incomplete_details = _event_field(resp_obj, "incomplete_details")
             elif event_type == "response.failed":
                 self.terminal_error = _event_field(resp_obj, "error")
         self.saw_response_completed = self.saw_response_completed or event_type == "response.completed"
-        self.terminal_status = self.terminal_status or event_type.removeprefix("response.")
+        if resp_obj is None:
+            self.terminal_status = event_type.removeprefix("response.")
         return True
 
     # Exact-type handlers first, then substring-matched ones in priority order. ``error`` frames
@@ -928,21 +972,41 @@ class _CodexResponseAssembler:
         return [entry[2] for entry in indexed]
 
     def result(self) -> SimpleNamespace:
-        # With only plain text deltas (no tool calls), synthesize one message item.
         output: List[Any] = list(self.output_items)
+        # A terminal snapshot may fill missing message items/phase, but never replace confirmed calls.
+        # Keep all items in one ordering path so a newly supplied message can precede pending calls.
+        if self.saw_response_completed and (self.pending_function_calls or self.terminal_messages):
+            for index, item in self.terminal_messages:
+                item_id = _event_field(item, "id")
+                match = next((pos for pos, existing in enumerate(self.output_items)
+                              if _event_field(existing, "type") == "message" and
+                              ((item_id and _event_field(existing, "id") == item_id) or
+                               (self.output_indexes[pos] == index and
+                                (not item_id or not _event_field(existing, "id"))))), None)
+                if match is not None:
+                    existing = self.output_items[match]
+                    key = self._message_key({"output_index": index}, existing)
+                    self.output_items[match] = self._message_with_phase(existing, key, item)
+                else:
+                    self.output_items.append(item)
+                    self.output_indexes.append(index)
+                    self.output_sequences.append(self.next_output_sequence)
+                    self.next_output_sequence += 1
+            output = self._settled_output()
+        elif self.output_items:
+            output = self.output_items[:]
+        # Only plain text deltas: synthesize after terminal recovery to avoid duplicating a real message.
         if not output and self.text_deltas and not self.has_tool_calls:
             content = [SimpleNamespace(type="output_text", text="".join(self.text_deltas))]
             output = [SimpleNamespace(type="message", role="assistant", status="completed", content=content)]
-        # Done items stay authoritative; settlement only fills the gap left by backends that omit
-        # per-item done events on a successful completion.
-        if self.pending_function_calls and self.saw_response_completed:
-            output = self._settled_output()
         # No terminal frame AND no usable content = truncated / rejected stream.
         if not self.saw_terminal and not output:
             raise RuntimeError("Codex Responses stream did not emit a terminal response")
+        incomplete_details = (self.terminal_incomplete_details if self.saw_terminal else
+                              SimpleNamespace(reason="stream_eof"))
         return SimpleNamespace(
             output=output, output_text="".join(self.text_deltas), usage=self.terminal_usage, status=self.terminal_status,
-            id=self.terminal_response_id, model=self.model, incomplete_details=self.terminal_incomplete_details,
+            id=self.terminal_response_id, model=self.model, incomplete_details=incomplete_details,
             error=self.terminal_error)
 
 
@@ -951,8 +1015,8 @@ def _consume_codex_event_stream(
     on_first_delta=None, on_event=None, interrupt_check=None,
 ) -> SimpleNamespace:
     """Consume a Codex Responses SSE stream into a Response-shaped ``SimpleNamespace`` (see
-    :class:`_CodexResponseAssembler`; ``status`` is ``completed`` when the stream ended with content but no
-    terminal frame; ``model`` comes from kwargs).
+    :class:`_CodexResponseAssembler`; a stream ending without a terminal frame retains partial content with
+    ``status=incomplete``; ``model`` comes from kwargs).
 
     Callbacks: ``on_text_delta`` per output_text delta, suppressed once a function_call is seen;
     ``on_reasoning_delta`` for reasoning and ``phase=analysis`` deltas (also commentary without a commentary
