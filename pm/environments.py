@@ -277,8 +277,8 @@ def running_from_selected_environment(project_root: Path) -> bool:
     return any(Path(entry).resolve() == selected for entry in sys.path if entry)
 
 
-def _require_own_dependencies(project_root: Path) -> None:
-    """With nothing committed, an interpreter keeps the packages it booted with.
+def _require_own_dependencies(project_root: Path, *, incompatible: tuple[int, int] | None = None) -> None:
+    """Without a loadable generation, keep the interpreter's own packages.
 
     PM's store Python boots with none, so for it there is nothing to keep: refuse instead of
     running on whatever PYTHONPATH it inherited (historically the pre-PM in-tree venv).
@@ -288,6 +288,11 @@ def _require_own_dependencies(project_root: Path) -> None:
     if sys.prefix != sys.base_prefix:
         return  # a venv interpreter (developer .venv, test env) carries its own packages
     if Path(sys.base_prefix).resolve().is_relative_to(store_root(project_root).resolve()):
+        if incompatible is not None:
+            raise RuntimeError(
+                f"committed dependency environment was built for Python {incompatible[0]}.{incompatible[1]} "
+                f"but this process runs {sys.version_info.major}.{sys.version_info.minor}"
+            )
         raise RuntimeError("no dependency environment is committed for this install")
 
 
@@ -317,6 +322,10 @@ def activate_dependencies(project_root: Path) -> None:
             while not held and (current := committed_venv(project_root)) not in (None, environment):
                 release()
                 environment, release = current, lease_generation(current)
+            built = venv_python_version(environment)
+            if built is not None and built != (sys.version_info.major, sys.version_info.minor):
+                release()
+                return _require_own_dependencies(project_root, incompatible=built)
             selected = site_packages(environment)
             if not selected.is_dir() and not runtime_facts_path(project_root).is_file():
                 return
@@ -326,6 +335,9 @@ def activate_dependencies(project_root: Path) -> None:
         environment = payload_venv(project_root)
         if environment is None:
             return _require_own_dependencies(project_root)
+        built = venv_python_version(environment)
+        if built is not None and built != (sys.version_info.major, sys.version_info.minor):
+            return _require_own_dependencies(project_root, incompatible=built)
         selected = site_packages(environment)
         if not selected.is_dir():
             return  # External/Nix interpreter owns its original sys.path.

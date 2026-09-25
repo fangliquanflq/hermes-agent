@@ -153,6 +153,59 @@ def test_boot_never_activates_the_pre_pm_venv(tmp_path, monkeypatch, interpreter
     assert result.stdout.strip().startswith(expected), result.stdout
 
 
+@pytest.mark.parametrize("interpreter", ["store", "venv"])
+def test_boot_rejects_committed_generation_from_another_python(tmp_path, monkeypatch, interpreter):
+    """Regression for #122395: foreign ABI packages cannot shadow the boot interpreter."""
+    import os
+    import subprocess
+    import sys
+    from pm import environments as runtime_paths
+
+    base_python = getattr(sys, "_base_executable", sys.executable)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HERMES_RUNTIME_DIR", str(Path(sys.base_prefix).resolve().parent))
+    root = tmp_path / "repo"
+    generation = runtime_paths.install_state_dir(root) / "environments" / "foreign"
+    selected = generation / "venv"
+    foreign = (sys.version_info.major, sys.version_info.minor + 1)
+    selected.mkdir(parents=True)
+    (selected / "pyvenv.cfg").write_text(f"version = {foreign[0]}.{foreign[1]}.0\n")
+    runtime_paths.site_packages(selected).mkdir(parents=True)
+    (runtime_paths.site_packages(selected) / "foreign_only.py").write_text("")
+    (generation / ".lease-managed").touch()
+    runtime_paths.runtime_facts_path(root).write_text(json.dumps({"packages": {"venv": {
+        "environment": str(selected),
+    }}}))
+
+    python = base_python
+    if interpreter == "venv":
+        subprocess.run([base_python, "-m", "venv", "--without-pip", str(tmp_path / "dev")],
+                       check=True, timeout=60)
+        python = str(runtime_paths.venv_python(tmp_path / "dev"))
+        (runtime_paths.site_packages(tmp_path / "dev") / "own_only.py").write_text("")
+    repo = Path(__file__).resolve().parents[2]
+    code = (
+        "import importlib.util, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+        "from pm.environments import activate_dependencies\n"
+        "try:\n    activate_dependencies(Path(sys.argv[2]))\n"
+        "except RuntimeError as exc:\n    print('refused:', exc)\n"
+        "print('foreign:', importlib.util.find_spec('foreign_only') is not None)\n"
+        "print('own:', importlib.util.find_spec('own_only') is not None if sys.prefix != sys.base_prefix else 'base')"
+    )
+    result = subprocess.run([python, "-I", "-c", code, str(repo), str(root)],
+                            env=dict(os.environ), capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert "foreign: False" in result.stdout
+    if interpreter == "store":
+        assert f"built for Python {foreign[0]}.{foreign[1]}" in result.stdout
+        assert "own: base" in result.stdout
+    else:
+        assert "refused:" not in result.stdout
+        assert "own: True" in result.stdout
+    leases = generation / ".leases"
+    assert not leases.exists() or not list(leases.iterdir())
+
+
 @pytest.mark.parametrize("data", [[], {"packages": []}, {"packages": {"venv": []}}])
 def test_malformed_selection_has_actionable_error(tmp_path, monkeypatch, data):
     from pm import environments as runtime_paths
