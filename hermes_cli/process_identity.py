@@ -379,8 +379,9 @@ def reap_orphaned_mcp_helpers(*, project_root: Optional[Path] = None, kill_fn=No
 def attach_self_to_kill_on_close_job() -> bool:
     """Place this process in a job that dies (whole tree) when we die. Windows-only, idempotent.
 
-    ``BREAKAWAY_OK`` keeps children spawned with ``CREATE_BREAKAWAY_FROM_JOB`` (gateway relaunch
-    during update, detached watchers) escaping exactly as before.
+    ``BREAKAWAY_OK`` keeps children explicitly spawned with ``CREATE_BREAKAWAY_FROM_JOB``
+    (gateway relaunch during update, detached watchers) escaping exactly as before.
+    Ordinary MCP children must remain in the job, including their descendants.
     """
     global _JOB_HANDLE
     if not _IS_WINDOWS or _JOB_HANDLE is not None:
@@ -393,8 +394,21 @@ def attach_self_to_kill_on_close_job() -> bool:
 
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
         JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x0800
-        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK = 0x1000
         JobObjectExtendedLimitInformation = 9
+
+        # WinDLL defaults return values and arguments to 32-bit c_int. HANDLEs are
+        # pointer-sized; a truncated job handle makes self-attach fail on 64-bit Windows.
+        for name, args, result in (
+            ("CreateJobObjectW", [ctypes.c_void_p, wintypes.LPCWSTR], wintypes.HANDLE),
+            ("SetInformationJobObject", [wintypes.HANDLE, ctypes.c_int,
+                                         ctypes.c_void_p, wintypes.DWORD], wintypes.BOOL),
+            ("GetCurrentProcess", [], wintypes.HANDLE),
+            ("AssignProcessToJobObject", [wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL),
+            ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
+        ):
+            fn = getattr(kernel32, name)
+            fn.argtypes = args
+            fn.restype = result
 
         class IO_COUNTERS(ctypes.Structure):
             _fields_ = [(n, ctypes.c_ulonglong) for n in (
@@ -422,9 +436,7 @@ def attach_self_to_kill_on_close_job() -> bool:
         if not job:
             return False
         info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = (
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
-        )
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
         ok = kernel32.SetInformationJobObject(job, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info))
         if not ok or not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
             kernel32.CloseHandle(job)
